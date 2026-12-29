@@ -73,11 +73,24 @@ mcpconform server.json .mcp.json tools.json --target anthropic,openai
 ```
 
 - `--target a,b` — provider profiles to check against. Empty = pure MCP-spec checks.
-- `--portable` — must satisfy the strictest common denominator of every major provider.
+- `--portable` — check every **verified** profile at once, including the synthetic `generic-strict` (strictest common denominator of the verified providers). Unverified stubs (e.g. `mistral`) are skipped so a guessed constraint can never fail a portability gate; target them explicitly with `--target` if you want them.
 - `--mode strict` — also apply each provider's strict-mode constraints.
 - `--format sarif --out file.sarif` — emit SARIF for GitHub code scanning.
 - `--min-severity error|warn|info` — report only findings at or above this tier. This is a **display filter**, not a fail-gate: the exit code is unaffected — only `error`-tier findings ever fail a run. Also settable as `minSeverity` in config. Handy in CI to drop info-tier noise without per-rule `off` suppressions.
+- `--type tools|server-json|client-config` — force the artifact type. An artifact whose shape matches no known type is reported as a `meta/unrecognized-artifact` error (naming a likely fix, e.g. `mcpServer` → `mcpServers`) instead of passing clean. A VS Code `settings.json` is linted through its `"mcp": {"servers": …}` block. A tools dump with zero tools, or a client config with zero servers, gets a `meta/empty-artifact` **warning** — prompt/resource-only servers are legitimate.
 - `--expand` — a few info rules flag framework-injected noise that repeats identically on every tool (e.g. FastMCP stamping a non-reverse-DNS `_meta` key on all of them). By default, when such a finding hits 3+ tools it collapses to a single line with a count — in the human report **and** in SARIF (one alert instead of N identical ones). `--expand` (or `expand` in config) lists every occurrence. Collapsing is display-only (never changes the exit code) and opt-in per rule (`aggregate: true` in `rules.json`): `warn`/`error` and per-tool-actionable info findings always stay itemized with their tool names.
+
+Every value option also accepts the `--opt=value` form. Unknown options, invalid values (`--format xml`), unknown `--target` profiles (`--target anthropc` lists the known ones), and invalid config (bad JSON, `"rules"` severities outside `error|warn|info|off`) are usage errors (exit `2`).
+
+### Exit codes
+
+| code | meaning |
+|------|---------|
+| `0` | no `error`-tier findings |
+| `1` | `error`-tier findings — including inputs that can't be read or parsed (a missing file, a directory, invalid JSON: `meta/parse-error`) or recognized (`meta/unrecognized-artifact`). Unreadable inputs are reported as findings, not usage errors |
+| `2` | usage error (bad option, config, or target), `inspect` couldn't start the server / `--min-tools` not met, or an internal failure. A crash while linting one artifact is reported as `meta/internal-error`; the other artifacts are still linted, and the run exits `2` |
+
+In CI, treat `1` as "the linter found problems" and `2` as "the linter could not do its job".
 
 ### Lint a live server (any language)
 
@@ -110,9 +123,24 @@ Lint on every push and upload findings to the Security tab as SARIF:
     files: server.json .mcp.json
     targets: anthropic,openai
 - uses: github/codeql-action/upload-sarif@v4
+  if: always() # upload even when findings fail the mcpconform step
   with:
     sarif_file: ${{ steps.mcpconform.outputs.sarif }}
 ```
+
+The job needs `permissions: security-events: write` for the upload. Inputs:
+
+| input | default | notes |
+|-------|---------|-------|
+| `files` | (required) | space- or newline-separated paths to existing files, taken literally (no glob expansion, no CLI flags) |
+| `targets` | `""` | comma-separated profiles, e.g. `anthropic,openai` |
+| `mode` | `""` | `default` \| `strict` |
+| `min-severity` | `""` | `error` \| `warn` \| `info` (display filter; pass/fail is unaffected) |
+| `config` | `""` | config file path (default: `./mcpconform.config.json` if present) |
+| `fail-on-error` | `"true"` | `"false"` keeps the step green on findings once the SARIF is written; a missing `files`/`config` path, unwritable `output`, bad input, or crash still fails |
+| `output` | `mcpconform.sarif` | SARIF path, also exposed as the `sarif` output |
+
+Empty `targets` / `mode` / `min-severity` fall back to the config file, then the CLI defaults.
 
 ## Provider-agnostic architecture
 
@@ -125,7 +153,7 @@ The engine knows nothing about any specific LLM vendor. Every *consumer* of a to
 --target (none)                      -> pure MCP spec (default, fully agnostic)
 --target anthropic                   -> one consumer
 --target anthropic,openai            -> portable: tool must satisfy BOTH
---portable                           -> survives every major provider
+--portable                           -> every verified profile (incl. generic-strict)
 ```
 
 ### Shipped profiles
@@ -135,10 +163,12 @@ The engine knows nothing about any specific LLM vendor. Every *consumer* of a to
 | `anthropic` | llm-provider | ✅ | `^[a-zA-Z0-9_-]{1,64}$` | strict mode drops min/max/length + recursion |
 | `openai` | llm-provider | ✅ | `^[a-zA-Z0-9_-]{1,64}$` | description ≤1024; strict = addlProps:false + all-required, depth ≤5 |
 | `gemini` | llm-provider | ✅ | `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$` | OpenAPI-3.0 subset (allowlist); no anyOf/$ref baseline |
-| `mistral` | llm-provider | ⛔ stub | — | demonstrates the extension pattern |
-| `generic-strict` | synthetic | ✅ | `^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$` | strictest common denominator (`--portable`) |
+| `mistral` | llm-provider | ⛔ stub | — | demonstrates the extension pattern; not in `--portable` |
+| `generic-strict` | synthetic | ✅ (derived) | `^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$` | strictest common denominator of the verified profiles; included in `--portable` |
 
-`verified: true` means every constraint was read from that consumer's own docs (cited in `source`). Findings from a `verified: false` profile are flagged by `meta/profile-unverified`, so a guessed number never reads as fact.
+`verified: true` means every constraint was read from that consumer's own docs (cited in `source`); for the synthetic `generic-strict` it means every constraint is derived from verified profiles. Findings from a `verified: false` profile are flagged by `meta/profile-unverified`, so a guessed number never reads as fact.
+
+Every profile — shipped or loaded from `profilesDir` in config — is validated against `profiles/profile.schema.json` when it loads. An invalid profile (bad JSON, a schema violation, an uncompilable name pattern, or a duplicate id within one directory) stops the run with exit `2` and names the file; a `profilesDir` profile that reuses a shipped id (e.g. your own `anthropic.json`) overrides it with a warning on stderr.
 
 ### The flagship divergence this catches
 
